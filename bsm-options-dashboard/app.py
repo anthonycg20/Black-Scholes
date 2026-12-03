@@ -3,6 +3,11 @@ Terminal Interactiva de Valoración de Opciones y Griegas (Black-Scholes-Merton)
 Aplicación principal en Streamlit.
 """
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -24,8 +29,16 @@ def cached_snapshot(ticker: str):
 
 
 @st.cache_data(ttl=300)
-def cached_chain(ticker: str, expiration: str, option_type: str):
-    return get_option_chain(ticker, expiration, option_type)
+def cached_chain(
+    ticker: str,
+    expiration: str,
+    option_type: str,
+    spot: float,
+    base_vol: float,
+    div_yield: float,
+    force_synthetic: bool,
+):
+    return get_option_chain(ticker, expiration, option_type, spot, base_vol, div_yield, force_synthetic)
 
 
 @st.cache_data(ttl=3600)
@@ -34,38 +47,44 @@ def cached_rf_rate():
 
 
 st.title("📈 Terminal de Derivados: Black-Scholes-Merton & Griegas")
-st.caption("Valoración en tiempo real, superficies de sensibilidad 3D y comparación contra cadenas de opciones reales vía yfinance.")
+st.caption("Valoración en tiempo real, superficies de sensibilidad 3D y comparación contra cadenas de opciones.")
 
 # --- BARRA LATERAL ---
 with st.sidebar:
     st.header("⚙️ Parámetros de Mercado")
-    ticker_input = st.text_input("Ticker del subyacente", value="AAPL").upper().strip()
+    ticker_input = st.text_input("Ticker del subyacente", value="SPY").upper().strip()
     option_type = st.radio("Tipo de Opción", ["call", "put"], horizontal=True, format_func=str.upper)
 
-    try:
-        snapshot = cached_snapshot(ticker_input)
-    except Exception as e:
-        st.error(f"Error al cargar {ticker_input}: {e}")
-        st.stop()
-
-    if not snapshot["expirations"]:
-        st.warning(f"No hay cadenas de opciones disponibles para {ticker_input}.")
-        st.stop()
+    snapshot = cached_snapshot(ticker_input)
+    data_mode = st.radio(
+        "Modo de Datos",
+        ["Automático (Yahoo + Respaldo)", "Simulación Offline"],
+        index=0,
+    )
+    force_synth = data_mode == "Simulación Offline" or snapshot.get("simulated_market", False)
 
     expiration = st.selectbox("Fecha de Vencimiento", snapshot["expirations"])
 
-    df_chain, T = cached_chain(ticker_input, expiration, option_type)
-    if df_chain.empty:
-        st.warning("La cadena de opciones para este vencimiento está vacía.")
-        st.stop()
+    df_chain, T = cached_chain(
+        ticker_input,
+        expiration,
+        option_type,
+        snapshot["spot"],
+        snapshot["hist_vol"],
+        snapshot["dividend_yield"],
+        force_synth,
+    )
 
-    # Seleccionar por defecto el strike más cercano al Spot (ATM)
     strikes = df_chain["strike"].tolist()
     atm_idx = int(np.argmin(np.abs(np.array(strikes) - snapshot["spot"])))
     selected_strike = st.selectbox("Precio de Ejercicio (Strike)", strikes, index=atm_idx)
 
     selected_row = df_chain[df_chain["strike"] == selected_strike].iloc[0]
-    market_iv = float(selected_row["impliedVolatility"]) if pd.notna(selected_row["impliedVolatility"]) else snapshot["hist_vol"]
+    market_iv = (
+        float(selected_row["impliedVolatility"])
+        if pd.notna(selected_row["impliedVolatility"]) and selected_row["impliedVolatility"] > 0.001
+        else snapshot["hist_vol"]
+    )
 
     st.divider()
     st.subheader("📐 Supuestos del Modelo")
@@ -83,7 +102,14 @@ with st.sidebar:
 
     default_rf = cached_rf_rate()
     r = st.slider("Tasa Libre de Riesgo (r)", 0.00, 0.12, float(np.clip(default_rf, 0.0, 0.12)), 0.0025, format="%.4f")
-    q = st.number_input("Dividend Yield (q)", min_value=0.0, max_value=0.20, value=float(snapshot["dividend_yield"]), step=0.001, format="%.4f")
+    q = st.number_input(
+        "Dividend Yield (q)",
+        min_value=0.0,
+        max_value=0.20,
+        value=float(snapshot["dividend_yield"]),
+        step=0.001,
+        format="%.4f",
+    )
 
 # --- CÁLCULOS PRINCIPALES ---
 S = snapshot["spot"]
@@ -107,7 +133,9 @@ k3.metric("Mercado (Mid/Last)", f"${market_price:,.2f}", help=f"Fuente: {selecte
 k4.metric("Diferencial (BSM - Mkt)", f"${edge_abs:+,.2f}", f"{edge_pct:+.1f}%")
 k5.metric("Volatilidad usada (σ)", f"{sigma * 100:.2f}%")
 
-if selected_row["priceSource"] != "Mid (Bid/Ask)":
+if "Simulada" in str(selected_row["priceSource"]):
+    st.info("ℹ️ Yahoo Finance limitó la cadena de opciones desde este servidor cloud; se cargó una cadena con Volatility Skew realista usando el precio Spot actual.")
+elif selected_row["priceSource"] != "Mid (Bid/Ask)":
     st.info("ℹ️ Bid o Ask es 0 (mercado cerrado o baja liquidez). Se utiliza `lastPrice` como respaldo.")
 
 # --- TARJETAS DE GRIEGAS ---
@@ -143,7 +171,6 @@ with tab1:
     st.plotly_chart(fig_greek, use_container_width=True)
 
 with tab2:
-    # Evaluar BSM vectorizado sobre toda la cadena en un rango razonable alrededor del spot
     df_comp = df_chain[(df_chain["strike"] >= S * 0.75) & (df_chain["strike"] <= S * 1.25)].copy()
     if df_comp.empty:
         df_comp = df_chain.copy()
@@ -157,7 +184,6 @@ with tab2:
         option_type=option_type,
         q=q,
     )
-    df_comp["diff"] = df_comp["bsmPrice"] - df_comp["midPrice"]
 
     st.plotly_chart(plot_bsm_vs_market(df_comp, S, option_type), use_container_width=True)
     st.plotly_chart(plot_volatility_smile(df_comp, S), use_container_width=True)
